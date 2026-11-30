@@ -32,6 +32,22 @@
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
 
+/* MGF1 types supported for RSA-PSS and RSA-OAEP */
+static int
+sc_pkcs11_supported_mgf1(CK_RSA_PKCS_MGF_TYPE mgf)
+{
+	switch (mgf) {
+	case CKG_MGF1_SHA1:
+	case CKG_MGF1_SHA224:
+	case CKG_MGF1_SHA256:
+	case CKG_MGF1_SHA384:
+	case CKG_MGF1_SHA512:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 /* Validate the mechanism-level RSA-PSS parameters without requiring OpenSSL.
  * Extracted from framework-pkcs15.c. Salt-length bounds depend on the key and
  * padding implementation.
@@ -53,16 +69,8 @@ sc_pkcs11_validate_pss_params(CK_MECHANISM_PTR pMechanism)
 		return CKR_MECHANISM_PARAM_INVALID;
 
 	pss_params = (CK_RSA_PKCS_PSS_PARAMS *)pMechanism->pParameter;
-	switch (pss_params->mgf) {
-	case CKG_MGF1_SHA1:
-	case CKG_MGF1_SHA224:
-	case CKG_MGF1_SHA256:
-	case CKG_MGF1_SHA384:
-	case CKG_MGF1_SHA512:
-		break;
-	default:
+	if (!sc_pkcs11_supported_mgf1(pss_params->mgf))
 		return CKR_MECHANISM_PARAM_INVALID;
-	}
 
 	/* CKM_RSA_PKCS_PSS accepts any supported hash. Combined mechanisms
 	 * require the hash declared in the mechanism.
@@ -87,6 +95,46 @@ sc_pkcs11_validate_pss_params(CK_MECHANISM_PTR pMechanism)
 	}
 
 	if (expected_hash == 0 || expected_hash != pss_params->hashAlg)
+		return CKR_MECHANISM_PARAM_INVALID;
+
+	return CKR_OK;
+}
+
+/* Validate the mechanism-level RSA-OAEP parameters without requiring OpenSSL.
+ * Shared by decryption on the card and encryption with a public key in
+ * software. Limits of the padding implementation are checked by the caller.
+ */
+CK_RV
+sc_pkcs11_validate_oaep_params(CK_MECHANISM_PTR pMechanism)
+{
+	const CK_RSA_PKCS_OAEP_PARAMS *oaep_params;
+
+	if (pMechanism == NULL_PTR)
+		return CKR_ARGUMENTS_BAD;
+
+	if (!pMechanism->pParameter ||
+			pMechanism->ulParameterLen != sizeof(CK_RSA_PKCS_OAEP_PARAMS))
+		return CKR_MECHANISM_PARAM_INVALID;
+
+	oaep_params = (const CK_RSA_PKCS_OAEP_PARAMS *)pMechanism->pParameter;
+	switch (oaep_params->hashAlg) {
+	case CKM_SHA_1:
+	case CKM_SHA224:
+	case CKM_SHA256:
+	case CKM_SHA384:
+	case CKM_SHA512:
+		break;
+	default:
+		return CKR_MECHANISM_PARAM_INVALID;
+	}
+
+	if (!sc_pkcs11_supported_mgf1(oaep_params->mgf))
+		return CKR_MECHANISM_PARAM_INVALID;
+
+	/* CKZ_DATA_SPECIFIED is the only defined source; 0 means no label */
+	if (oaep_params->source != 0 && oaep_params->source != CKZ_DATA_SPECIFIED)
+		return CKR_MECHANISM_PARAM_INVALID;
+	if (oaep_params->pSourceData == NULL && oaep_params->ulSourceDataLen != 0)
 		return CKR_MECHANISM_PARAM_INVALID;
 
 	return CKR_OK;
@@ -422,8 +470,13 @@ sc_pkcs11_md_final(struct sc_pkcs11_session *session,
 		*pulDataLen = 0;
 
 	rv = op->type->md_final(op, pData, pulDataLen);
-	if (rv == CKR_BUFFER_TOO_SMALL)
-		LOG_FUNC_RETURN(context,  pData == NULL ? CKR_OK : CKR_BUFFER_TOO_SMALL);
+	/* application is requesting buffer size ? */
+	if (pData == NULL) {
+		/* do not terminate session for CKR_OK */
+		if (rv == CKR_BUFFER_TOO_SMALL || rv == CKR_OK)
+			LOG_FUNC_RETURN(context, CKR_OK);
+	} else if (rv == CKR_BUFFER_TOO_SMALL)
+		LOG_FUNC_RETURN(context, CKR_BUFFER_TOO_SMALL);
 
 	session_stop_operation(session, SC_PKCS11_OPERATION_DIGEST);
 	LOG_FUNC_RETURN(context, (int) rv);
@@ -1281,12 +1334,12 @@ sc_pkcs11_unwrap(struct sc_pkcs11_session *session,
 
 	CK_RV rv;
 
-	if (!session || !session->slot || !(p11card = session->slot->p11card))
+	if (!session || !session->slot || !(p11card = session->slot->p11card) || !pMechanism)
 		return CKR_ARGUMENTS_BAD;
 
 	/* See if we support this mechanism type */
 	mt = sc_pkcs11_find_mechanism(p11card, pMechanism->mechanism, CKF_UNWRAP);
-	if (mt == NULL)
+	if (mt == NULL || mt->unwrap == NULL)
 		return CKR_MECHANISM_INVALID;
 
 	/* See if compatible with key type */
@@ -1339,14 +1392,12 @@ sc_pkcs11_deri(struct sc_pkcs11_session *session,
 
 	CK_RV rv;
 
-
-	if (!session || !session->slot
-	 || !(p11card = session->slot->p11card))
+	if (!session || !session->slot || !(p11card = session->slot->p11card) || !pMechanism)
 		return CKR_ARGUMENTS_BAD;
 
 	/* See if we support this mechanism type */
 	mt = sc_pkcs11_find_mechanism(p11card, pMechanism->mechanism, CKF_DERIVE);
-	if (mt == NULL)
+	if (mt == NULL || mt->derive == NULL)
 		return CKR_MECHANISM_INVALID;
 
 	/* See if compatible with key type */
@@ -1401,7 +1452,8 @@ sc_pkcs11_deri(struct sc_pkcs11_session *session,
 	    template[0].pValue = keybuf;
 	    template[0].ulValueLen = ulDataLen;
 
-	    dkey->ops->set_attribute(session, dkey, &template[0]);
+	    if (dkey && dkey->ops && dkey->ops->set_attribute)
+		    dkey->ops->set_attribute(session, dkey, &template[0]);
 
 	    memset(keybuf,0,ulDataLen);
 	}
@@ -1424,18 +1476,21 @@ sc_pkcs11_encrypt_init(sc_pkcs11_operation_t *operation,
 	struct operation_data *data;
 	CK_RV rv;
 
+	if (!operation || !key || !key->ops || !key->ops->encrypt)
+		return CKR_ARGUMENTS_BAD;
+
 	if (!(data = new_operation_data()))
 		return CKR_HOST_MEMORY;
 
 	data->key = key;
 
 	if (key->ops->can_do) {
-		rv = key->ops->can_do(operation->session, key, operation->type->mech, CKF_ENCRYPT);
+		rv = key->ops->can_do(operation->session, key, operation->type ? operation->type->mech : 0, CKF_ENCRYPT);
 		if ((rv == CKR_OK) || (rv == CKR_FUNCTION_NOT_SUPPORTED)) {
 			/* Mechanism recognized and can be performed by pkcs#15 card or algorithm references not supported */
 		} else {
 			/* Mechanism cannot be performed by pkcs#15 card, or some general error. */
-			free(data);
+			operation_data_release(data);
 			LOG_FUNC_RETURN(context, (int)rv);
 		}
 	}
@@ -1457,6 +1512,9 @@ sc_pkcs11_encrypt(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulEncryptedDataLen, ulLastEncryptedPartLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pEncryptedData && !pulEncryptedDataLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1467,6 +1525,8 @@ sc_pkcs11_encrypt(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->encrypt)
+		return CKR_FUNCTION_FAILED;
 
 	/* Encrypt (Update) */
 	rv = key->ops->encrypt(operation->session, key, &operation->mechanism,
@@ -1505,6 +1565,9 @@ sc_pkcs11_encrypt_update(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulEncryptedPartLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pEncryptedPart && !pulEncryptedPartLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1514,6 +1577,8 @@ sc_pkcs11_encrypt_update(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->encrypt)
+		return CKR_FUNCTION_FAILED;
 
 	rv = key->ops->encrypt(operation->session, key, &operation->mechanism,
 			pPart, ulPartLen, pEncryptedPart, &ulEncryptedPartLen);
@@ -1533,6 +1598,9 @@ sc_pkcs11_encrypt_final(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulLastEncryptedPartLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pLastEncryptedPart && !pulLastEncryptedPartLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1542,6 +1610,8 @@ sc_pkcs11_encrypt_final(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->encrypt)
+		return CKR_FUNCTION_FAILED;
 
 	rv = key->ops->encrypt(operation->session, key, &operation->mechanism,
 			NULL, 0, pLastEncryptedPart, &ulLastEncryptedPartLen);
@@ -1561,19 +1631,22 @@ sc_pkcs11_decrypt_init(sc_pkcs11_operation_t *operation,
 	struct operation_data *data;
 	CK_RV rv;
 
+	if (!operation || !key || !key->ops || !key->ops->decrypt)
+		return CKR_ARGUMENTS_BAD;
+
 	if (!(data = new_operation_data()))
 		return CKR_HOST_MEMORY;
 
 	data->key = key;
 
 	if (key->ops->can_do)   {
-		rv = key->ops->can_do(operation->session, key, operation->type->mech, CKF_DECRYPT);
+		rv = key->ops->can_do(operation->session, key, operation->type ? operation->type->mech : 0, CKF_DECRYPT);
 		if ((rv == CKR_OK) || (rv == CKR_FUNCTION_NOT_SUPPORTED))   {
 			/* Mechanism recognized and can be performed by pkcs#15 card or algorithm references not supported */
 		}
 		else {
 			/* Mechanism cannot be performed by pkcs#15 card, or some general error. */
-			free(data);
+			operation_data_release(data);
 			LOG_FUNC_RETURN(context, (int) rv);
 		}
 	}
@@ -1594,6 +1667,9 @@ sc_pkcs11_decrypt(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulDataLen, ulLastDataLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pData && !pulDataLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1604,6 +1680,8 @@ sc_pkcs11_decrypt(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->decrypt)
+		return CKR_FUNCTION_FAILED;
 
 	/* Decrypt */
 	rv = key->ops->decrypt(operation->session, key, &operation->mechanism,
@@ -1644,6 +1722,9 @@ sc_pkcs11_decrypt_update(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulPartLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pPart && !pulPartLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1653,6 +1734,8 @@ sc_pkcs11_decrypt_update(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->decrypt)
+		return CKR_FUNCTION_FAILED;
 
 	rv = key->ops->decrypt(operation->session,
 			key, &operation->mechanism,
@@ -1674,6 +1757,9 @@ sc_pkcs11_decrypt_final(sc_pkcs11_operation_t *operation,
 	CK_RV rv;
 	CK_ULONG ulLastPartLen;
 
+	if (!operation || !operation->priv_data)
+		return CKR_ARGUMENTS_BAD;
+
 	/* PKCS#11: If pBuf is not NULL_PTR, then *pulBufLen must contain the size in bytes.. */
 	if (pLastPart && !pulLastPartLen)
 		return CKR_ARGUMENTS_BAD;
@@ -1683,6 +1769,8 @@ sc_pkcs11_decrypt_final(sc_pkcs11_operation_t *operation,
 	data = (struct operation_data *)operation->priv_data;
 
 	key = data->key;
+	if (!key || !key->ops || !key->ops->decrypt)
+		return CKR_FUNCTION_FAILED;
 
 	rv = key->ops->decrypt(operation->session,
 			key, &operation->mechanism,
@@ -1700,6 +1788,8 @@ sc_pkcs11_derive(sc_pkcs11_operation_t *operation,
 	    CK_BYTE_PTR pmechParam, CK_ULONG ulmechParamLen,
 	    CK_BYTE_PTR pData, CK_ULONG_PTR pulDataLen)
 {
+	if (!operation || !basekey || !basekey->ops || !basekey->ops->derive)
+		return CKR_ARGUMENTS_BAD;
 
 	return basekey->ops->derive(operation->session,
 		    basekey,
@@ -1754,6 +1844,9 @@ sc_pkcs11_new_fw_mechanism(CK_MECHANISM_TYPE mech,
 				CK_RV (*copy_priv_data)(const void *mech_data, void **new_data))
 {
 	sc_pkcs11_mechanism_type_t *mt;
+
+	if (!pInfo)
+		return NULL;
 
 	mt = calloc(1, sizeof(*mt));
 	if (mt == NULL)
@@ -1863,7 +1956,7 @@ sc_pkcs11_register_sign_and_hash_mechanism(struct sc_pkcs11_card *p11card,
 	LOG_FUNC_CALLED(p11card->card->ctx);
 	sc_log(p11card->card->ctx, "mech = 0x%lx, hash_mech = 0x%lx", mech, hash_mech);
 
-	if (!sign_type)
+	if (!sign_type || sign_type->key_types[0] < 0)
 		LOG_FUNC_RETURN(p11card->card->ctx, CKR_MECHANISM_INVALID);
 	mech_info = sign_type->mech_info;
 
