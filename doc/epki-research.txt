@@ -1,0 +1,49 @@
+SmartCafe Expert 7 with cryptovision ePKIApplet 2.130
+
+The experimental epki-research driver requires explicit enablement, the
+observed SmartCafe Expert 7 ATR, the PKCS#15 application AID, and applet
+interface version 0x0282. This combination does not identify a unique card
+personalization. When disabled, the driver sends no probe. Other profiles,
+including versions 2.129 and 2.126, are not supported.
+
+Start with public PKCS#15 objects. To configure an isolated test process,
+point OPENSC_CONF at a separate configuration:
+
+    app default {
+        card_drivers = epki-research;
+        card_driver epki-research {
+            enable_profile = true;
+        }
+    }
+
+To enable RSA-2048 PKCS#1 v1.5 signing, add enable_local_signing = true
+inside card_driver. A separate enable_raw_rsa_signing = true lets OpenSC
+encode PSS in software. This does not imply native PSS support. Do not
+enable these options for other cards. The driver does not support
+decryption, PIN changes, unblock, key generation, or other card writes.
+
+Signing uses a user PIN at reference 1 and a key selected by PKCS#15. The
+driver retains no PIN and does not retry verification. OpenSC's normal
+PKCS#15 cache may revalidate the PIN in a new transaction. Do not put a
+PIN in the configuration or on the command line, and leave PIN-level
+debug logging disabled.
+
+Use opensc-tool --name and pkcs11-tool --list-objects with the isolated
+configuration to check recognition and public objects. Use the module
+built from the same source tree to sign a fresh local message and verify
+the signature independently with its public key. Enter the PIN only at
+the local prompt. Stop on failure without retrying the PIN.
+
+With cmocka enabled, the synthetic driver and PKCS#15 lifecycle tests run
+as part of the unit suite. Run them without a reader using:
+
+    make -C src/tests/unittests check TESTS='epki-research epki-lifecycle'
+
+Interface provenance: the profile and key/PIN descriptors were checked
+against independent card observations and public standards. The exact
+version query, PIN binding, security environment, and signature commands
+also draw on limited static analysis and runtime observations of
+SCinterface 8.3.13. BSI 0804-2012, section 2, documents the version tag
+for a related profile, not this profile's complete command binding.
+No vendor code, binaries, cardholder data, or personal card fixtures are
+included.
