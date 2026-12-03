@@ -205,6 +205,12 @@ parameter validation from PR #3896. Strict Linux builds passed all 21
 offline unit programs with OpenSSL and all 20 without OpenSSL. The ePKI
 driver and lifecycle regressions were retained; no physical card was used.
 
+On 3 December 2026, the combined branch was merged with OpenSC master
+9e616865e00072e02826efbdddca91a0a1de3673. The upstream change only updates
+.gitignore. Linux builds with -Werror and cmocka passed all 21 offline unit
+programs with OpenSSL and all 20 without OpenSSL, including the ePKI driver
+and lifecycle programs in both builds. No physical card was used.
+
 The dated results below describe earlier revisions, not a new hardware run.
 
 On 23 October 2026, the revised ePKIApplet 2.130 implementation, based on
