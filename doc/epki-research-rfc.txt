@@ -218,6 +218,13 @@ without OpenSSL, including both ePKI programs in each build. Whitespace,
 changed C formatting and shell syntax checks passed. No physical card
 or hosted CI was used for this validation.
 
+On 5 December 2026, the combined branch was merged with OpenSC master
+d0571189d079253f5d6b219e06ba67bde3f68b28. Clean native Linux builds with
+-Werror and cmocka passed all 21 offline unit programs with OpenSSL and
+all 20 without, including both ePKI programs in each build. Whitespace
+and changed C/H formatting checks passed; no shell scripts changed.
+No physical card or hosted CI was used for this validation.
+
 The dated results below describe earlier revisions, not a new hardware run.
 
 On 23 October 2026, the revised ePKIApplet 2.130 implementation, based on
